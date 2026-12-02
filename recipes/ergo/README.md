@@ -34,7 +34,9 @@ recipes/ergo/
     │   └── kustomize/
     │       ├── base/deploy.yaml          source of the manifest, with comments
     │       └── overlays/gb300/kustomization.yaml
-    └── disagg-gb300-agentx/              same layout, 1P1D
+    ├── disagg-gb300-agentx/              same layout, 1P1D
+    ├── agg-b200-agentx/                  B200 aggregated (deploy-b200.yaml, overlays/b200)
+    └── disagg-b200-agentx/               B200 1P1D (deploy-b200.yaml, overlays/b200)
 ```
 
 ## Hardware
@@ -194,6 +196,64 @@ When to pick which:
 - The 1P1D TTFT tail (P90) is longer, because one prefill pair serves all requests. Use aggregated if you need a short tail.
 - Scale both with independent deployments.
 
+## B200 (aggregated and 1P1D)
+
+`sglang/agg-b200-agentx` runs one TP8/EP8 worker on one 8-GPU B200 node (8 GPUs). `sglang/disagg-b200-agentx` runs one TP8/EP8 prefill worker and one TP8/EP8 decode worker, each on one 8-GPU B200 node (16 GPUs), with Mooncake KV transfer between the nodes. Image, checkpoint, PVC layout, parsers, served model name, and the bf16 draft KV cache are the same as for GB300. No ComputeDomain is used.
+
+```bash
+kubectl apply -f recipes/ergo/sglang/agg-b200-agentx/deploy-b200.yaml -n ${NAMESPACE}      # 8 GPUs, 1 node
+kubectl apply -f recipes/ergo/sglang/disagg-b200-agentx/deploy-b200.yaml -n ${NAMESPACE}   # 16 GPUs, 2 nodes
+```
+
+B200 prerequisites in addition to the common ones:
+
+- Host memory: the aggregated worker and the 1P1D prefill worker use HiCache (`--hicache-size 120`). With the bf16 draft KV cache SGLang also allocates a draft host pool, about 1.43 TB of host memory per node in total. The worker requests `memory: 1450Gi` so it lands on a node with that much free host memory; on a node shared with other workloads it is OOMKilled at startup.
+- RDMA (1P1D only): the prefill and decode workers move the KV cache over RDMA. If your cluster exposes RDMA through a device plugin resource or needs an explicit device list (`--disaggregation-ib-device`, `NCCL_IB_HCA`), add them in your own overlay. They are cluster specific and not part of the recipe.
+
+B200 engine settings (all in `kustomize/base/deploy.yaml`; they differ from GB300 on purpose):
+
+- `deep_gemm` MoE runner (`flashinfer_prims_ts` was not swept on B200), `--mem-fraction-static 0.9`, `--swa-full-tokens-ratio 0.03`, `--disable-custom-all-reduce`.
+- Aggregated: `--max-running-requests 72`, `--cuda-graph-max-bs-decode 72`, HiCache 120 (kernel IO, page_first, write_through), fused Ergo/DSpark env set, `SGLANG_ERGO_PREFILL_SEQ_PARALLEL=1`.
+- 1P1D prefill: `--max-running-requests 64`, HiCache 120, `deepep_v2`, no fused env set. 1P1D decode: `--max-running-requests 128`, `--moe-a2a-backend none`, `--disaggregation-decode-enable-radix-cache`, fused env set.
+- Aggregated worker: `EP_DISABLE_GIN=1`. DeepEP v2 otherwise needs NCCL GIN (RDMA NICs in the pod) and the worker fails at startup with "NCCL GIN is unavailable"; with it set the single-node worker needs no RDMA.
+- Frontend: KV router (`--router-mode kv`) with hard session affinity (`DYN_ROUTER_SESSION_AFFINITY_MODE=hard`), so an agentic session stays on one worker and reuses its prefix cache.
+
+### B200 results
+
+Same method as GB300 (AgentX, 1200 s, fresh engine per point, acceptance length pinned to 4.28 for throughput, SLA user tok/s P50 at least 50 and TTFT P50 below 2 s). Measured on a CI build of the same release content (SGLang runtime commit `e2f8e7db`), before re-validation on the published tag.
+
+| Recipe | GPUs | Concurrency | tok/s/GPU (figure of merit) | user tok/s P50 | TTFT P50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Aggregated | 8 | 66 | 103.9 | 82.0 | 0.65 s |
+| Disaggregated 1P1D | 16 | 32 | 32.8 | 145.4 | 0.94 s |
+
+Both rows meet the SLA. The aggregated point was not pushed to the knee (user tok/s P50 82 leaves headroom).
+
+The rendered manifests were re-checked by deploying `deploy-b200.yaml` as shipped (only cluster scheduling, the PVC path, and for 1P1D the RDMA resource added in a local overlay): aggregated 104.8 tok/s/GPU (user tok/s P50 82.2, TTFT P50 0.68 s) and 1P1D 34.8 tok/s/GPU (user tok/s P50 148.2, TTFT P50 0.54 s) at the same concurrencies, both within run-to-run noise of the table above.
+
+The bf16 draft KV cache costs KV capacity on B200: per worker about 3.58M tokens without it and 2.93M with it (aggregated), 3.54M and 2.96M (1P1D decode). The aggregated recipe loses about 5 percent (109.6 to 103.9 tok/s/GPU at concurrency 66). One B200 decode node limits 1P1D to low concurrency on AgentX; the warmup at concurrency 48 and above did not complete within the 1200 s request timeout.
+
+### B200 accuracy (no acceptance pinning)
+
+| Benchmark | Aggregated | Disaggregated 1P1D |
+| --- | ---: | ---: |
+| GPQA-Diamond (198 questions) | 0.934 (185/198) | 0.899 (178/198) |
+| IFEval prompt strict | 0.919 | 0.891 |
+| IFEval instruction strict | 0.940 | 0.920 |
+| IFEval prompt loose | 0.934 | 0.909 |
+| IFEval instruction loose | 0.951 | 0.932 |
+
+The aggregated and 1P1D results agree within run-to-run noise (GPQA-Diamond one standard deviation is about 2.1 points; both recipes run the same weights, engine settings, and bf16 draft KV cache). GPQA-Diamond: AIPerf 0.13.0 `--accuracy-benchmark gpqa_diamond`, temperature 1.0, top_p 0.95, max tokens 100000, concurrency 10. IFEval: lm-eval `ifeval`, chat template, temperature 0, max_gen_toks 8192. Measured acceptance length (engine log, unpinned): aggregated 3.62 during GPQA-Diamond and 3.42 during IFEval; 1P1D 3.59 during GPQA-Diamond.
+
+### B200 QA suite (aggregated and 1P1D)
+
+QA nemo-auto-test `inference-full-scope` (recipe-qa skill, endpoint mode, real acceptance). Aggregated (deployed from `deploy-b200.yaml`): P0 57 PASS, 13 KNOWN (open Dynamo frontend trackers), 1 FAIL, 25 SKIP. 1P1D: P0 57 PASS, 13 KNOWN, 1 FAIL, 25 SKIP. In both, the one P0 FAIL is `high_effort_reasoning` on `/v1/responses` (reasoning-budget exhaustion), the same known failure as on GB300; it is non-blocking under `FOR_CND_CI=true`.
+
+### B200 open items
+
+- Re-run one throughput point per recipe on the published `1.8.0-ergo-dev.1` container (measured on a CI build of the same release content).
+- The `flashinfer_prims_ts` MoE runner on B200, and the aggregated concurrency knee above 66.
+
 ## Known limitations
 
 - The Dynamo frontend rejects some OpenAI parameters:
@@ -217,4 +277,5 @@ When to pick which:
 - Larger prefill chunks (32768): no gain, and they need a larger DeepEP dispatch budget.
 - TP4 (weights do not fit on 4 GPUs) and EP different from TP (DeepEP v2 ties them): not possible.
 - 16 GPU layouts with 2 aggregated replicas or one TP16 worker, and 1P2D or 2P1D: worse per GPU than the recipe unit.
+- B200 1P2D with the bf16 draft KV cache: the AgentX warmup stalled at concurrency 112 and 84 (decode KV capacity). Without the bf16 draft KV cache 1P2D measured 96.1 tok/s/GPU at concurrency 112, but that configuration collapses the real acceptance length, so it is not shipped.
 
